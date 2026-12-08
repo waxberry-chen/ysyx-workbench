@@ -10,6 +10,7 @@
 !README.md
 !.gitignore
 !.gitmodules
+!/AGENTS.md
 !init.sh
 nvboard/
 /fceux-am
@@ -17,9 +18,13 @@ nvboard/
 /am-kernels
 /rt-thread-am
 /artifacts/
+/qna/
 
 # Keep maintained documentation, including notes/output
 /docs/*
+!/docs/workflow/
+!/docs/workflow/**/*.md
+!/docs/workflow/**/
 !/docs/figures/
 !/docs/figures/**
 !/docs/notes/
