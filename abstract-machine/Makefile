@@ -45,28 +45,15 @@ endif
 
 ## 2. General Compilation Targets
 
-# NPC profile/capacity/frequency are part of every object and library path.
+# AM software layout: mrom|flash-sram|flash-psram
 ARCH_BUILD := $(ARCH)
 ifneq ($(filter %-ysyxsoc,$(ARCH)),)
-SOC_BOOT ?= mrom
-ifneq ($(filter $(SOC_BOOT),mrom flash-sram flash-psram),$(SOC_BOOT))
-$(error AM SOC_BOOT must be mrom, flash-sram or flash-psram)
-endif
-ifneq ($(SOC_BOOT),mrom)
-ARCH_BUILD := $(ARCH)-$(SOC_BOOT)
-endif
-export SOC_BOOT
-endif
-ifneq ($(filter %-npc,$(ARCH)),)
-NPC_PLATFORM ?= legacy
-SRAM_BYTES ?= 1048576
-MTIME_HZ ?= 1000000
-ifeq ($(NPC_PLATFORM),b1)
-ARCH_BUILD := $(ARCH)-b1-$(SRAM_BYTES)-$(MTIME_HZ)
-else ifneq ($(NPC_PLATFORM),legacy)
-$(error NPC_PLATFORM must be legacy or b1)
-endif
-export NPC_PLATFORM SRAM_BYTES MTIME_HZ
+  SOC_BOOT ?= flash-sram
+  ifneq ($(filter $(SOC_BOOT),mrom flash-sram flash-psram),$(SOC_BOOT))
+    $(error AM SOC_BOOT must be mrom, flash-sram or flash-psram)
+  endif
+  ARCH_BUILD := $(ARCH)-$(SOC_BOOT)
+  export SOC_BOOT
 endif
 
 ### Create the destination directory (`build/$ARCH`)
