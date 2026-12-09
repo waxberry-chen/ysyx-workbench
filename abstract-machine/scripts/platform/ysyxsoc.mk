@@ -21,8 +21,7 @@ image: image-dep
 insert-arg: image
 	@python3 $(AM_HOME)/tools/insert-arg.py $(IMAGE).bin $(MAINARGS_MAX_LEN) "$(MAINARGS_PLACEHOLDER)" "$(mainargs)"
 
-# The reference profile is isolated from NEMU's normal .config and build.
+# Run on ysyxSoC with DiffTest enabled by default (override with DIFF=0).
+DIFF ?= 1
 run: insert-arg
-	$(MAKE) -C $(NPC_HOME) soc-ref SOC_BOOT=mrom
-	$(MAKE) -C $(NPC_HOME) run SOC_BOOT=$(if $(filter mrom,$(SOC_BOOT)),mrom,flash) IMG=$(IMAGE).bin \
-	  ARGS="--diff $(NPC_HOME)/../nemu/build/ysyxsoc/nemu-ref.so $(ARGS)"
+	$(MAKE) -C $(NPC_HOME) run SOC_BOOT=$(SOC_BOOT) DIFF=$(DIFF) IMG=$(IMAGE).bin ARGS="$(ARGS)"

@@ -8,21 +8,16 @@
 !*.sv
 !*.cc
 !*.cpp
-!/tests/axi4lite_xbar_config_test.py
-!/tests/axi4lite_slaves_config_test.py
-!/tests/b1_system_test.py
-!/tests/b1_closure_test.py
-!/tests/b1_coverage_check.py
-!/tests/b1_waveforms.py
-!/tests/synthesis_scope_check.py
-!/tests/ysyx_soc_contract_check.py
-!/tests/isa_contract_test.py
 !*.f
 !.gitignore
 !README.md
 **/build/
 
 /ref-flow
+
+# Maintained unit test helpers
+!/tests/bpu_test.py
+!/tests/synthesis_scope_check.py
 
 # Maintained NPC EDA flow (private site configs stay local).
 !/flow/**/*.py
@@ -32,16 +27,3 @@
 # 工艺数据仅在本机/服务器使用，不提交供应商库。
 /flow/00_indata/DB/*
 !/flow/00_indata/DB/README.md
-
-!/tests/m5_s1_test.py
-!/tests/m5_s2_test.py
-!/tests/m5_s3_test.py
-!/tests/m5_s4_test.py
-!/tests/m5_s5_test.py
-!/tests/soc-timer/rtthread-bsp.patch
-!/tests/m5_s6_test.py
-!/tests/m5_s8_test.py
-!/tests/bpu_test.py
-!/tests/bpu_system.py
-!/tests/bpu_performance.py
-!/scripts/soc_delay.py

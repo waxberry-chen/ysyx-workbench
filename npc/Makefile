@@ -1,30 +1,114 @@
-# M5: real SoC harness, AM runtime and per-commit DiffTest.
-# S1 retains independent responder checks alongside real-system tests.
-.DEFAULT_GOAL := help
-NPC_HOME := $(abspath .)
-VSRC_DIR := $(NPC_HOME)/vsrc/core
-OBJ_DIR := $(NPC_HOME)/build/m5-s1
-NPC_PLATFORM ?= ysyxsoc
-ifneq ($(NPC_PLATFORM),ysyxsoc)
-$(error legacy/B1 retired in M5 S1; reproduce them with the M4/S0 Git revision)
-endif
-.PHONY: help lint build run sim
-help:
-	@echo 'M5 S1: make s1-test; make lint; artifacts: npc/build/m5-s1'
-	@echo 'M5 S2: make s2-test; make run IMG=/path/to/mrom.bin [ARGS="..."]'
-	@echo 'M5 S3: make s3-test; AM ARCH=riscv32e-ysyxsoc; make soc-ref'
-	@echo 'M5 S4: make s4-test; make run SOC_BOOT=flash IMG=/path/to/flash.bin'
-	@echo 'M5 S5: make s5-test; timer IRQ, AM context and RT-Thread tick'
-	@echo 'M5 S6: make s6-test; preemption/wakeup, stack/heap, serial UART and system regression'
-	@echo 'M5 S7: make -C flow check test scope-check; server DC/PT uses configs/npc_soc_cpu.tcl under 00_indata'
-	@echo 'M5 S8: make s8-test S8_ARGS="--out /path/to/new-run"; clean local functional rebuild, no DC/PT'
-	@echo 'GShare: make bpu-test; make bpu-performance; make bpu-system; soc-build BPU_MODE=0|1|2'
-lint:
-	verilator --lint-only --sv --assert -Wall -Wno-fatal --top-module ysyx_25030087 -F filelist-soc.f
-include scripts/tests.mk
-include scripts/soc.mk
+#############################
+#     NPC SoC Simulator     #
+#############################
 
-# A new source checkout isolates this reproduction from existing build caches.
-.PHONY: s8-test
-s8-test:
-	python3 tests/m5_s8_test.py $(S8_ARGS)
+.DEFAULT_GOAL := help
+
+### 1. Configuration ###
+NPC_HOME := $(abspath .)
+SOC_HOME := $(abspath ../ysyxSoC)
+NEMU_REF := $(abspath ../nemu/build/ysyxsoc/nemu-ref.so)
+
+# Unified boot/layout selector shared with AM: flash-sram | flash-psram | mrom
+# Hardware note: flash-sram and flash-psram share the same Flash simulator
+# (reset PC = 0x30000000); only the default software image differs.
+SOC_BOOT ?= flash-sram
+DIFF     ?= 0
+TRACE    ?= 0
+ARGS     ?=
+
+ifeq ($(SOC_BOOT),mrom)
+  BUILD_DIR  := $(NPC_HOME)/build/mrom
+  BOOT_FLAGS :=
+  BOOT_ARG   := --mrom
+else ifneq ($(filter $(SOC_BOOT),flash-sram flash-psram),)
+  BUILD_DIR  := $(NPC_HOME)/build/flash
+  BOOT_FLAGS := -DNPC_FLASH_BOOT
+  BOOT_ARG   := --flash
+else
+  $(error SOC_BOOT must be flash-sram, flash-psram, or mrom (got: $(SOC_BOOT)))
+endif
+
+IMG ?= $(abspath ../am-kernels/tests/cpu-tests/build/dummy-riscv32e-ysyxsoc-$(SOC_BOOT).bin)
+
+### 2. Sources & Artifacts  ###
+TOP_MODULE := ysyxSoCFull
+FILELIST   := $(NPC_HOME)/filelist-soc.f
+SOC_RTL    := $(SOC_HOME)/build/ysyxSoCFull.v
+SOC_PERIPH := $(shell find $(SOC_HOME)/perip -name '*.v' | sort)
+RTL_SRCS   := $(abspath $(shell sed -e '/^[[:space:]]*\#/d' -e '/^[[:space:]]*$$/d' $(FILELIST)))
+SIM_SRCS   := $(NPC_HOME)/sim/soc_monitor.sv $(NPC_HOME)/sim/bpu_monitor.sv
+CSRC       := $(NPC_HOME)/csrc/soc/main.cpp $(NPC_HOME)/csrc/soc/difftest.cpp
+CHDR       := $(wildcard $(NPC_HOME)/csrc/soc/*.h)
+VBIN       := $(BUILD_DIR)/V$(TOP_MODULE)
+
+### 3. Verilator Flags  ###
+VFLAGS := --cc --exe --build -j 2 --sv --timing --assert --trace-fst \
+          --timescale-override 1ns/1ps \
+          -Wall -Wno-fatal -Wno-SYNCASYNCNET \
+          -Werror-WIDTH -Werror-PINMISSING -Werror-PINNOTFOUND \
+          -Werror-LATCH -Werror-UNOPTFLAT -Werror-UNDRIVEN \
+          --top-module $(TOP_MODULE) \
+          -I$(SOC_HOME)/perip/uart16550/rtl \
+          -I$(SOC_HOME)/perip/spi/rtl \
+          -F $(FILELIST) $(SOC_RTL) $(SOC_PERIPH) $(SIM_SRCS) $(CSRC) \
+          $(BOOT_FLAGS) \
+          -CFLAGS '-std=c++17 -Wall -Wextra $(BOOT_FLAGS)' \
+          -LDFLAGS '-ldl' \
+          --Mdir $(BUILD_DIR)
+
+RUN_DEPS := $(VBIN)
+RUN_ARGS := $(BOOT_ARG) "$(IMG)"
+ifeq ($(DIFF),1)
+  RUN_DEPS += soc-ref
+  RUN_ARGS += --diff "$(NEMU_REF)"
+endif
+ifeq ($(TRACE),1)
+  RUN_ARGS += --trace "$(BUILD_DIR)/wave.fst"
+endif
+RUN_ARGS += $(ARGS)
+
+### 4. Targets ##
+.PHONY: help build run sim soc-ref soc-verilog lint clean
+
+help:
+	@printf '%s\n' \
+	  'Usage:' \
+	  '  make build [SOC_BOOT=flash-sram|flash-psram|mrom]' \
+	  '  make run   [SOC_BOOT=flash-sram|flash-psram|mrom] [IMG=path.bin] [DIFF=0|1] [TRACE=0|1] [ARGS="..."]' \
+	  '  make soc-ref       Build NEMU ysyxSoC DiffTest reference library' \
+	  '  make soc-verilog   Regenerate ysyxSoCFull.v from Chisel' \
+	  '  make lint          Lint CPU RTL (filelist-soc.f)' \
+	  '  make clean         Remove npc/build' \
+	  'Module unit tests live in tests/Makefile (run: make -C tests).'
+
+$(SOC_RTL):
+	$(MAKE) -C $(SOC_HOME) verilog
+
+soc-verilog:
+	$(MAKE) -C $(SOC_HOME) verilog
+
+soc-ref:
+	$(MAKE) -C ../nemu -f scripts/ysyxsoc.mk
+
+$(VBIN): $(SOC_RTL) $(RTL_SRCS) $(SOC_PERIPH) $(SIM_SRCS) $(CSRC) $(CHDR) $(FILELIST)
+	mkdir -p $(BUILD_DIR)
+	verilator $(VFLAGS)
+
+build: $(VBIN)
+
+run: $(RUN_DEPS)
+	@test -f "$(IMG)" || { \
+	  echo "Image not found: $(IMG)"; \
+	  echo "Build it with: make -C ../am-kernels/tests/cpu-tests ARCH=riscv32e-ysyxsoc SOC_BOOT=$(SOC_BOOT) ALL=dummy image"; \
+	  exit 1; \
+	}
+	$(VBIN) $(RUN_ARGS)
+
+sim: run
+
+lint:
+	verilator --lint-only --sv --assert -Wall -Wno-fatal --top-module ysyx_25030087 -F $(FILELIST)
+
+clean:
+	rm -rf $(NPC_HOME)/build
