@@ -37,9 +37,11 @@ FILELIST   := $(NPC_HOME)/filelist-soc.f
 SOC_RTL    := $(SOC_HOME)/build/ysyxSoCFull.v
 SOC_PERIPH := $(shell find $(SOC_HOME)/perip -name '*.v' | sort)
 RTL_SRCS   := $(abspath $(shell sed -e '/^[[:space:]]*\#/d' -e '/^[[:space:]]*$$/d' $(FILELIST)))
-SIM_SRCS   := $(NPC_HOME)/sim/soc_monitor.sv $(NPC_HOME)/sim/bpu_monitor.sv
-CSRC       := $(NPC_HOME)/csrc/soc/main.cpp $(NPC_HOME)/csrc/soc/difftest.cpp
-CHDR       := $(wildcard $(NPC_HOME)/csrc/soc/*.h)
+SIM_SRCS   := $(NPC_HOME)/sim/soc_monitor.sv
+CSRC       := $(NPC_HOME)/csrc/main.cpp $(NPC_HOME)/csrc/mem.cpp \
+              $(NPC_HOME)/csrc/uart.cpp $(NPC_HOME)/csrc/timer.cpp \
+              $(NPC_HOME)/csrc/difftest.cpp
+CHDR       := $(wildcard $(NPC_HOME)/csrc/*.h)
 VBIN       := $(BUILD_DIR)/V$(TOP_MODULE)
 
 ### 3. Verilator Flags  ###
