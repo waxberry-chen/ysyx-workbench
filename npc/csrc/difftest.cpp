@@ -73,6 +73,8 @@ bool difftest_init(const char *ref_so_path, uint32_t reset_pc) {
     return false;
   }
 
+  // check ascii code defined in ysyxSoC difftest interface function
+  // SOC + word count, ASCII
   if (abi() != SOC_REF_ABI) {
     sim_fail("Incompatible SoC reference ABI");
     return false;

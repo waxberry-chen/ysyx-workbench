@@ -31,3 +31,5 @@ nvboard/
 !/docs/notes/**
 !/docs/lectures/
 !/docs/lectures/**
+!/docs/specs/
+!/docs/specs/**
