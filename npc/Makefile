@@ -7,7 +7,7 @@
 ### 1. Configuration ###
 NPC_HOME := $(abspath .)
 SOC_HOME := $(abspath ../ysyxSoC)
-NEMU_REF := $(abspath ../nemu/build/ysyxsoc/nemu-ref.so)
+NEMU_REF := $(abspath ../nemu/build/ysyxsoc-ref/nemu-ysyxsoc-ref.so)
 
 # Unified boot/layout selector shared with AM: flash-sram | flash-psram | mrom
 # Hardware note: flash-sram and flash-psram share the same Flash simulator
@@ -91,7 +91,7 @@ soc-verilog:
 	$(MAKE) -C $(SOC_HOME) verilog
 
 soc-ref:
-	$(MAKE) -C ../nemu -f scripts/ysyxsoc.mk
+	$(MAKE) -C ../nemu -f scripts/ysyxsoc-ref.mk
 
 $(VBIN): $(SOC_RTL) $(RTL_SRCS) $(SOC_PERIPH) $(SIM_SRCS) $(CSRC) $(CHDR) $(FILELIST)
 	mkdir -p $(BUILD_DIR)
