@@ -16,14 +16,20 @@
 #include <isa.h>
 
 word_t isa_raise_intr(word_t NO, vaddr_t epc) {
-  /* TODO: Trigger an interrupt/exception with ``NO''.
-   * Then return the address of the interrupt/exception vector.
-   */
-  cpu.csr.mepc = epc;   // trap inst addr
-  cpu.csr.mcause = NO;  // typically 0x11 M-mode call
-  return cpu.csr.mtvec;
+  cpu.csr.mepc = epc & ~3u;
+  cpu.csr.mcause = NO;
+  return cpu.csr.mtvec & ~3u;
 }
 
-word_t isa_query_intr() {
+// DiffTest supplies its own interrupt state. Synchronous exceptions save MIE here.
+vaddr_t riscv_trap(word_t cause, vaddr_t epc, word_t tval) {
+  word_t status = cpu.csr.mstatus;
+  word_t saved_ie = (status & MSTATUS_MIE) << 4;
+  (void)tval;
+  cpu.csr.mstatus = MSTATUS_MPP | saved_ie;
+  return isa_raise_intr(cause, epc);
+}
+
+word_t isa_query_intr(void) {
   return INTR_EMPTY;
 }

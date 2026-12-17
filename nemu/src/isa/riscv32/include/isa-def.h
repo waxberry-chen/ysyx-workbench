@@ -18,14 +18,20 @@
 
 #include <common.h>
 
+#define MSTATUS_MIE  (1u << 3)
+#define MSTATUS_MPIE (1u << 7)
+#define MSTATUS_MPP  (3u << 11)
+
+vaddr_t riscv_trap(word_t cause, vaddr_t epc, word_t tval);
+
 typedef struct {
   word_t mstatus; // 0x300
   word_t mtvec;   // 0x305
   word_t mepc;    // 0x341
   word_t mcause;  // 0x342
 #ifdef CONFIG_YSYXSOC
-  word_t mie;     // 0x304: MTIE only
-  word_t mip;     // 0x344: externally synchronized MTIP, read-only
+  word_t mie;     // 0x304
+  word_t mip;     // 0x344, driven by the platform
 #endif
 } CSR;
 

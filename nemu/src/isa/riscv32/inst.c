@@ -18,96 +18,203 @@
 #include <cpu/ifetch.h>
 #include <cpu/decode.h>
 #include <ftrace.h>
+#ifdef CONFIG_YSYXSOC
+#include <memory/ysyxsoc.h>
+#endif
 
 #define R(i) gpr(i)
 #define Mr vaddr_read
 #define Mw vaddr_write
 
 enum {
-  TYPE_I, TYPE_U, TYPE_S, // original
-  TYPE_J, TYPE_B, TYPE_R, // need to add
-  TYPE_N, // none
+  TYPE_I, TYPE_U, TYPE_S, TYPE_J, TYPE_B, TYPE_R,
+  TYPE_CSR, TYPE_N,
 };
 
-#define src1R() do { *src1 = R(rs1); } while (0)
-#define src2R() do { *src2 = R(rs2); } while (0)
 #define immI() do { *imm = SEXT(BITS(i, 31, 20), 12); } while(0)
 #define immU() do { *imm = SEXT(BITS(i, 31, 12), 20) << 12; } while(0)
 #define immS() do { *imm = (SEXT(BITS(i, 31, 25), 7) << 5) | BITS(i, 11, 7); } while(0)
 #define immJ() do { *imm = (SEXT(BITS(i, 31, 31), 1) << 20) | (BITS(i, 19, 12) << 12) | (BITS(i, 20, 20) << 11) | (BITS(i, 30, 21) << 1); } while(0)
 #define immB() do { *imm = (SEXT(BITS(i, 31, 31), 1) << 12) | (BITS(i, 7, 7) << 11) | (BITS(i, 30, 25) << 5) | (BITS(i, 11, 8) << 1); } while(0)
 
-// Decode the operand according to the instruction type
-static void decode_operand(Decode *s, int *rd, word_t *src1, word_t *src2, word_t *imm, int type) {
+// Check only register fields used by the matched instruction. In particular,
+// bits 19:15 of an immediate CSR instruction hold a five-bit constant.
+static bool decode_operand(Decode *s, int *rd, word_t *src1, word_t *src2, word_t *imm, int type) {
   uint32_t i = s->isa.inst;
-  int rs1 = BITS(i, 19, 15);  // RTFM
+  int rs1 = BITS(i, 19, 15);
   int rs2 = BITS(i, 24, 20);
-  *rd     = BITS(i, 11, 7);
+  *rd = BITS(i, 11, 7);
+
+  bool has_rd = type != TYPE_S && type != TYPE_B && type != TYPE_N;
+  bool has_rs2 = type == TYPE_R || type == TYPE_S || type == TYPE_B;
+  bool has_rs1 = has_rs2 || type == TYPE_I || (type == TYPE_CSR && !BITS(i, 14, 14));
+  int count = ARRLEN(cpu.gpr);
+  if ((has_rd && *rd >= count) || (has_rs1 && rs1 >= count) || (has_rs2 && rs2 >= count)) {
+    return false;
+  }
+
+  if (has_rs1) {
+    *src1 = R(rs1);
+  }
+  if (has_rs2) {
+    *src2 = R(rs2);
+  }
   switch (type) {
-    case TYPE_I: src1R();          immI(); break;
-    case TYPE_U:                   immU(); break;
-    case TYPE_S: src1R(); src2R(); immS(); break;
-    case TYPE_J:                   immJ(); break;
-    case TYPE_B: src1R(); src2R(); immB(); break;
-    case TYPE_N:                           break;
-    case TYPE_R: src1R(); src2R();         break;
-    default: panic("unsupported type = %d", type);
+    case TYPE_I:
+      immI();
+      break;
+    case TYPE_U:
+      immU();
+      break;
+    case TYPE_S:
+      immS();
+      break;
+    case TYPE_J:
+      immJ();
+      break;
+    case TYPE_B:
+      immB();
+      break;
+    default: break;
+  }
+  return true;
+}
+
+static word_t *csr_register(word_t addr) {
+  switch (addr) {
+    case 0x300: return &cpu.csr.mstatus;
+    case 0x305: return &cpu.csr.mtvec;
+    case 0x341: return &cpu.csr.mepc;
+    case 0x342: return &cpu.csr.mcause;
+#ifdef CONFIG_YSYXSOC
+    case 0x304: return &cpu.csr.mie;
+    case 0x344: return &cpu.csr.mip;
+#endif
+    default: return NULL;
   }
 }
 
-word_t csr_read(word_t index) {
-  switch (index) {
-    case 0x300: return cpu.csr.mstatus;
-    case 0x305: return cpu.csr.mtvec;
-    case 0x341: return cpu.csr.mepc;
-    case 0x342: return cpu.csr.mcause;
-#ifdef CONFIG_YSYXSOC
-    case 0x304: return cpu.csr.mie;
-    case 0x344: return cpu.csr.mip;
-#endif
-    default: assert(0);
-  } 
-}
-
-void csr_write(word_t index, word_t wdata) {
-  switch(index) {
-    case 0x300: cpu.csr.mstatus = (wdata & 0x88u) | 0x1800u; return;
-    case 0x305: cpu.csr.mtvec   = wdata & ~3u; return;
-    case 0x341: cpu.csr.mepc    = wdata & ~3u; return;
-    case 0x342: cpu.csr.mcause  = wdata; return;
-#ifdef CONFIG_YSYXSOC
-    case 0x304: cpu.csr.mie = wdata & 0x80u; return;
-    case 0x344: return; // implemented bits are hardware-owned
-#endif
-    default: assert(0);
+static word_t csr_write_value(word_t addr, word_t value, word_t old) {
+  switch (addr) {
+    case 0x300: return (value & 0x88u) | MSTATUS_MPP;
+    case 0x304: return value & 0x80u;
+    case 0x305:
+    case 0x341: return value & ~3u;
+    case 0x344: return old;  // Hardware-owned pending bits.
+    default: return value;
   }
 }
 
-#define MSTATUS_MIE  (1u << 3)
-#define MSTATUS_MPIE (1u << 7)
-#define MSTATUS_MPP  (3u << 11)
-
-static void m_trap_update_mstatus(word_t *mstatus) {
-  word_t old = *mstatus;
-  // MIE -> MPIE
-  *mstatus = (old & ~MSTATUS_MPIE) | ((old & MSTATUS_MIE) << 4);
-  // MIE set 0
-  *mstatus &= ~MSTATUS_MIE;
-  // MPP <- M-mode (0x3)
-  *mstatus = (*mstatus & ~MSTATUS_MPP) | MSTATUS_MPP;
+static void exception(Decode *s, word_t cause, word_t tval) {
+  s->dnpc = riscv_trap(cause, s->pc, tval);
 }
 
-static void m_ret_update_mstatus(word_t *mstatus) {
-  word_t old = *mstatus;
-  // MPIE -> MIE
-  *mstatus = (old & ~MSTATUS_MIE) | ((old & MSTATUS_MPIE) >> 4);
-  // MPIE set 1 
-  *mstatus |= MSTATUS_MPIE;
-  // always M-mode 
-  *mstatus = (*mstatus & ~MSTATUS_MPP) | MSTATUS_MPP;
+static void illegal_instruction(Decode *s) {
+#ifdef CONFIG_YSYXSOC
+  exception(s, 2, s->isa.inst);
+#else
+  INV(s->pc);
+#endif
 }
 
-// isa_raise_intr() in `nemu/src/isa/riscv32/system/intr.c`
+static void execute_csr(Decode *s, int rd, word_t src1) {
+  uint32_t inst = s->isa.inst;
+  word_t addr = BITS(inst, 31, 20);
+  word_t rs1 = BITS(inst, 19, 15);
+  word_t operand = BITS(inst, 14, 14) ? rs1 : src1;
+  enum { CSR_WRITE = 1, CSR_SET, CSR_CLEAR };
+  int op = BITS(inst, 13, 12);
+  bool write = op == CSR_WRITE || rs1 != 0;
+  word_t *reg = csr_register(addr);
+  if (!reg) {
+    illegal_instruction(s);
+    return;
+  }
+
+  word_t old = *reg;
+  if (write) {
+    word_t value = operand;
+    if (op == CSR_SET) {
+      value = old | operand;
+    } else if (op == CSR_CLEAR) {
+      value = old & ~operand;
+    }
+    *reg = csr_write_value(addr, value, old);
+  }
+  R(rd) = old;
+}
+
+static bool check_access(Decode *s, vaddr_t addr, int len, bool store) {
+#ifdef CONFIG_YSYXSOC
+  if (addr & (len - 1)) {
+    exception(s, store ? 6 : 4, addr);
+    return false;
+  }
+  bool mapped = store ? soc_memory_writable(addr, len) : soc_memory_span(addr, len);
+  if (!mapped && !soc_device_access(addr, len, store)) {
+    exception(s, store ? 7 : 5, addr);
+    return false;
+  }
+#endif
+  return true;
+}
+
+static void load(Decode *s, int rd, vaddr_t addr, int len, bool sign_extend) {
+  if (!check_access(s, addr, len, false)) {
+    return;
+  }
+  word_t value = Mr(addr, len);
+  if (sign_extend && len == 1) {
+    value = SEXT(value, 8);
+  } else if (sign_extend && len == 2) {
+    value = SEXT(value, 16);
+  }
+  R(rd) = value;
+}
+
+static void store(Decode *s, vaddr_t addr, int len, word_t value) {
+  if (check_access(s, addr, len, true)) {
+    Mw(addr, len, value);
+  }
+}
+
+static void machine_return(Decode *s) {
+  word_t status = cpu.csr.mstatus;
+  word_t restored_ie = (status & MSTATUS_MPIE) >> 4;
+  cpu.csr.mstatus = MSTATUS_MPP | MSTATUS_MPIE | restored_ie;
+  s->dnpc = cpu.csr.mepc & ~3u;
+}
+
+static void jump(Decode *s, int rd, vaddr_t target) {
+  s->dnpc = target;
+  if (rd != 0) {
+    R(rd) = s->snpc;
+  }
+#ifdef CONFIG_FTRACE
+  int rs1 = BITS(s->isa.inst, 19, 15);
+  bool indirect = BITS(s->isa.inst, 6, 0) == 0x67;
+  if (rd == 1 || (indirect && rd == 0 && rs1 == 0)) {
+    ftrace_call(s->pc, target);
+  } else if (indirect && rd == 0 && rs1 == 1) {
+    ftrace_ret(s->pc, target);
+  }
+#endif
+}
+
+static void branch(Decode *s, word_t offset, bool taken) {
+  if (taken) {
+    jump(s, 0, s->pc + offset);
+  }
+}
+
+// Widen before signed division so INT32_MIN / -1 is representable on the host.
+static word_t signed_div(int32_t dividend, int32_t divisor) {
+  return divisor == 0 ? UINT32_MAX : (word_t)((int64_t)dividend / divisor);
+}
+
+static word_t signed_rem(int32_t dividend, int32_t divisor) {
+  return divisor == 0 ? dividend : (int64_t)dividend % divisor;
+}
 
 static int decode_exec(Decode *s) {
   s->dnpc = s->snpc;
@@ -116,20 +223,22 @@ static int decode_exec(Decode *s) {
 #define INSTPAT_MATCH(s, name, type, ... /* execute body */ ) { \
   int rd = 0; \
   word_t src1 = 0, src2 = 0, imm = 0; \
-  decode_operand(s, &rd, &src1, &src2, &imm, concat(TYPE_, type)); \
+  if (!decode_operand(s, &rd, &src1, &src2, &imm, concat(TYPE_, type))) { \
+    illegal_instruction(s); \
+    return 0; \
+  } \
   __VA_ARGS__ ; \
 }
-IFDEF(CONFIG_FTRACE, int rs1_for_jalr = BITS(INSTPAT_INST(s), 19, 15));
 
   INSTPAT_START();
   // RISCV32I
   INSTPAT("??????? ????? ????? ??? ????? 01101 11", lui    , U, R(rd) = imm); // Load upper immediate (origin)
   INSTPAT("??????? ????? ????? ??? ????? 00101 11", auipc  , U, R(rd) = s->pc + imm); // Add upper immediate to pc (origin)
-  INSTPAT("??????? ????? ????? 000 ????? 00000 11", lb     , I, R(rd) = SEXT(Mr(src1 + imm, 1), 8));
-  INSTPAT("??????? ????? ????? 001 ????? 00000 11", lh     , I, R(rd) = SEXT(Mr(src1 + imm, 2), 16));
-  INSTPAT("??????? ????? ????? 010 ????? 00000 11", lw     , I, R(rd) = SEXT(Mr(src1 + imm, 4), 32)); // Load word
-  INSTPAT("??????? ????? ????? 100 ????? 00000 11", lbu    , I, R(rd) = Mr(src1 + imm, 1)); // Load byte unsigned (origin)
-  INSTPAT("??????? ????? ????? 101 ????? 00000 11", lhu    , I, R(rd) = Mr(src1 + imm, 2));
+  INSTPAT("??????? ????? ????? 000 ????? 00000 11", lb     , I, load(s, rd, src1 + imm, 1, true));
+  INSTPAT("??????? ????? ????? 001 ????? 00000 11", lh     , I, load(s, rd, src1 + imm, 2, true));
+  INSTPAT("??????? ????? ????? 010 ????? 00000 11", lw     , I, load(s, rd, src1 + imm, 4, false));
+  INSTPAT("??????? ????? ????? 100 ????? 00000 11", lbu    , I, load(s, rd, src1 + imm, 1, false));
+  INSTPAT("??????? ????? ????? 101 ????? 00000 11", lhu    , I, load(s, rd, src1 + imm, 2, false));
   INSTPAT("??????? ????? ????? 000 ????? 00100 11", addi   , I, R(rd) = src1 + imm); // Add immediate
   INSTPAT("??????? ????? ????? 010 ????? 00100 11", slti   , I, R(rd) = ((int32_t)src1 < (int32_t)imm) ? 1 : 0);   // >>> PROBLEM
   INSTPAT("??????? ????? ????? 011 ????? 00100 11", sltiu  , I, R(rd) = (src1 < imm) ? 1 : 0); 
@@ -139,29 +248,24 @@ IFDEF(CONFIG_FTRACE, int rs1_for_jalr = BITS(INSTPAT_INST(s), 19, 15));
   INSTPAT("0000000 ????? ????? 001 ????? 00100 11", slli   , I, R(rd) = src1 << BITS(imm, 5, 0));
   INSTPAT("0000000 ????? ????? 101 ????? 00100 11", srli   , I, R(rd) = src1 >> BITS(imm, 5, 0));
   INSTPAT("0100000 ????? ????? 101 ????? 00100 11", srai   , I, R(rd) = (int32_t)src1 >> BITS(imm, 5, 0));
-  INSTPAT("??????? ????? ????? 000 ????? 11001 11", jalr   , I, s->dnpc = (src1 + imm) & ~1u; R(rd) = s->snpc;
-                                                                IFDEF(CONFIG_FTRACE, if(rd==1) ftrace_call(s->pc, s->dnpc);
-                                                                if(rd==0) {
-                                                                  if(rs1_for_jalr==1) ftrace_ret(s->pc, s->dnpc);
-                                                                  else if(rs1_for_jalr==0) ftrace_call(s->pc, s->dnpc);}
-                                                                ););
-  INSTPAT("??????? ????? ????? 000 ????? 01000 11", sb     , S, Mw(src1 + imm, 1, src2)); // Store byte (origin)
-  INSTPAT("??????? ????? ????? 001 ????? 01000 11", sh     , S, Mw(src1 + imm, 2, src2));
-  INSTPAT("??????? ????? ????? 010 ????? 01000 11", sw     , S, Mw(src1 + imm, 4, src2)); // Store word
-  INSTPAT("??????? ????? ????? ??? ????? 11011 11", jal    , J, R(rd) = s->snpc; s->dnpc = s->pc + imm; if(rd==1) IFDEF(CONFIG_FTRACE, ftrace_call(s->pc, s->dnpc));); // Jump and link
-  INSTPAT("??????? ????? ????? 000 ????? 11000 11", beq    , B, s->dnpc = (src1 == src2) ? s->pc + imm : s->dnpc); // Branch when equal
-  INSTPAT("??????? ????? ????? 001 ????? 11000 11", bne    , B, s->dnpc = (src1 != src2) ? s->pc + imm : s->dnpc); // Branch when not equal
-  INSTPAT("??????? ????? ????? 100 ????? 11000 11", blt    , B, s->dnpc = ((int32_t)src1 < (int32_t)src2) ? s->pc + imm : s->dnpc);
-  INSTPAT("??????? ????? ????? 101 ????? 11000 11", bge    , B, s->dnpc = ((int32_t)src1 >= (int32_t)src2) ? s->pc + imm : s->dnpc);
-  INSTPAT("??????? ????? ????? 110 ????? 11000 11", bltu   , B, s->dnpc = (src1 < src2) ? s->pc + imm : s->dnpc);
-  INSTPAT("??????? ????? ????? 111 ????? 11000 11", bgeu   , B, s->dnpc = (src1 >= src2) ? s->pc + imm : s->dnpc);
+  INSTPAT("??????? ????? ????? 000 ????? 11001 11", jalr   , I, jump(s, rd, (src1 + imm) & ~1u));
+  INSTPAT("??????? ????? ????? 000 ????? 01000 11", sb     , S, store(s, src1 + imm, 1, src2)); // Store byte (origin)
+  INSTPAT("??????? ????? ????? 001 ????? 01000 11", sh     , S, store(s, src1 + imm, 2, src2));
+  INSTPAT("??????? ????? ????? 010 ????? 01000 11", sw     , S, store(s, src1 + imm, 4, src2)); // Store word
+  INSTPAT("??????? ????? ????? ??? ????? 11011 11", jal    , J, jump(s, rd, s->pc + imm));
+  INSTPAT("??????? ????? ????? 000 ????? 11000 11", beq    , B, branch(s, imm, src1 == src2)); // Branch when equal
+  INSTPAT("??????? ????? ????? 001 ????? 11000 11", bne    , B, branch(s, imm, src1 != src2)); // Branch when not equal
+  INSTPAT("??????? ????? ????? 100 ????? 11000 11", blt    , B, branch(s, imm, (int32_t)src1 < (int32_t)src2));
+  INSTPAT("??????? ????? ????? 101 ????? 11000 11", bge    , B, branch(s, imm, (int32_t)src1 >= (int32_t)src2));
+  INSTPAT("??????? ????? ????? 110 ????? 11000 11", bltu   , B, branch(s, imm, src1 < src2));
+  INSTPAT("??????? ????? ????? 111 ????? 11000 11", bgeu   , B, branch(s, imm, src1 >= src2));
   INSTPAT("0000000 ????? ????? 000 ????? 01100 11", add    , R, R(rd) = src1 + src2);
   INSTPAT("0100000 ????? ????? 000 ????? 01100 11", sub    , R, R(rd) = src1 - src2);
   INSTPAT("0000000 ????? ????? 001 ????? 01100 11", sll    , R, R(rd) = src1 << BITS(src2, 4, 0));
   INSTPAT("0000000 ????? ????? 010 ????? 01100 11", slt    , R, R(rd) = ((int32_t)src1 < (int32_t)src2));
   INSTPAT("0000000 ????? ????? 011 ????? 01100 11", sltu   , R, R(rd) = (src1 < src2));
   INSTPAT("0000000 ????? ????? 100 ????? 01100 11", xor    , R, R(rd) = src1 ^ src2);
-  INSTPAT("0000000 ????? ????? 101 ????? 01100 11", srl    , R, R(rd) = src1 >> src2);
+  INSTPAT("0000000 ????? ????? 101 ????? 01100 11", srl    , R, R(rd) = src1 >> BITS(src2, 4, 0));
   INSTPAT("0100000 ????? ????? 101 ????? 01100 11", sra    , R, R(rd) = (int)src1 >> BITS(src2, 4, 0));
   INSTPAT("0000000 ????? ????? 110 ????? 01100 11", or     , R, R(rd) = src1 | src2);
   INSTPAT("0000000 ????? ????? 111 ????? 01100 11", and    , R, R(rd) = src1 & src2);
@@ -171,25 +275,21 @@ IFDEF(CONFIG_FTRACE, int rs1_for_jalr = BITS(INSTPAT_INST(s), 19, 15));
   INSTPAT("0000001 ????? ????? 001 ????? 01100 11", mulh   , R, R(rd) = BITS(SEXT((int64_t)(int32_t)src1 * (int64_t)(int32_t)src2, 64), 63, 32)); // HERE DIFFICULT
   INSTPAT("0000001 ????? ????? 010 ????? 01100 11", mulhsu , R, R(rd) = BITS(SEXT(((int64_t)(int32_t)src1 * (uint64_t)src2), 64), 63, 32));
   INSTPAT("0000001 ????? ????? 011 ????? 01100 11", mulhu  , R, R(rd) = BITS(SEXT(((uint64_t)src1 * (uint64_t)src2), 64), 63, 32));
-  INSTPAT("0000001 ????? ????? 100 ????? 01100 11", div    , R, R(rd) = (int)src1 / (int)src2);
-  INSTPAT("0000001 ????? ????? 101 ????? 01100 11", divu   , R, R(rd) = src1 / src2);
-  INSTPAT("0000001 ????? ????? 110 ????? 01100 11", rem    , R, R(rd) = ((int)src1 % (int)src2));
-  INSTPAT("0000001 ????? ????? 111 ????? 01100 11", remu   , R, R(rd) = (src1 % src2));
+  INSTPAT("0000001 ????? ????? 100 ????? 01100 11", div    , R, R(rd) = signed_div(src1, src2));
+  INSTPAT("0000001 ????? ????? 101 ????? 01100 11", divu   , R, R(rd) = src2 == 0 ? UINT32_MAX : src1 / src2);
+  INSTPAT("0000001 ????? ????? 110 ????? 01100 11", rem    , R, R(rd) = signed_rem(src1, src2));
+  INSTPAT("0000001 ????? ????? 111 ????? 01100 11", remu   , R, R(rd) = src2 == 0 ? src1 : src1 % src2);
 
-  // Same minimal M-only CSR bank as NPC. NEMU retains its own M extension.
-  // Immediate CSR operands are zimm, never register indices (also in RVE).
-  INSTPAT("??????? ????? ????? 001 ????? 11100 11", csrrw  , I, if (rd) R(rd) = csr_read(imm); csr_write(imm, src1));
-  INSTPAT("??????? ????? ????? 010 ????? 11100 11", csrrs  , I, word_t old = csr_read(imm); if (rd) R(rd) = old; if (BITS(s->isa.inst, 19, 15)) csr_write(imm, old | src1));
-  INSTPAT("??????? ????? ????? 011 ????? 11100 11", csrrc  , I, word_t old = csr_read(imm); if (rd) R(rd) = old; if (BITS(s->isa.inst, 19, 15)) csr_write(imm, old & ~src1));
-  INSTPAT("??????? ????? ????? 101 ????? 11100 11", csrrwi , N, word_t addr = BITS(s->isa.inst, 31, 20); if (rd) R(rd) = csr_read(addr); csr_write(addr, BITS(s->isa.inst, 19, 15)));
-  INSTPAT("??????? ????? ????? 110 ????? 11100 11", csrrsi , N, word_t addr = BITS(s->isa.inst, 31, 20), zimm = BITS(s->isa.inst, 19, 15), old = csr_read(addr); if (rd) R(rd) = old; if (zimm) csr_write(addr, old | zimm));
-  INSTPAT("??????? ????? ????? 111 ????? 11100 11", csrrci , N, word_t addr = BITS(s->isa.inst, 31, 20), zimm = BITS(s->isa.inst, 19, 15), old = csr_read(addr); if (rd) R(rd) = old; if (zimm) csr_write(addr, old & ~zimm));
+  // Zicsr. funct3 000 and 100 are not CSR operations.
+  INSTPAT("??????? ????? ????? ?01 ????? 11100 11", csrrw  , CSR, execute_csr(s, rd, src1));
+  INSTPAT("??????? ????? ????? ?10 ????? 11100 11", csrrs  , CSR, execute_csr(s, rd, src1));
+  INSTPAT("??????? ????? ????? ?11 ????? 11100 11", csrrc  , CSR, execute_csr(s, rd, src1));
   INSTPAT("??????? ????? ????? 000 ????? 00011 11", fence  , N, (void)0);
 
-  INSTPAT("0000000 00000 00000 000 00000 11100 11", ecall  , N, s->dnpc = isa_raise_intr(11, s->pc); m_trap_update_mstatus(&cpu.csr.mstatus)); 
-  INSTPAT("0011000 00010 00000 000 00000 11100 11", mret   , N, s->dnpc = cpu.csr.mepc; m_ret_update_mstatus(&cpu.csr.mstatus));
-  INSTPAT("0000000 00001 00000 000 00000 11100 11", ebreak , N, NEMUTRAP(s->pc, R(10))); // environment break, R(10) is $a0
-  INSTPAT("??????? ????? ????? ??? ????? ????? ??", inv    , N, INV(s->pc)); // 
+  INSTPAT("0011000 00010 00000 000 00000 11100 11", mret   , N, machine_return(s));
+  INSTPAT("0000000 00000 00000 000 00000 11100 11", ecall  , N, exception(s, 11, 0));
+  INSTPAT("0000000 00001 00000 000 00000 11100 11", ebreak , N, NEMUTRAP(s->pc, R(10)));
+  INSTPAT("??????? ????? ????? ??? ????? ????? ??", inv    , N, illegal_instruction(s));
   INSTPAT_END();
 
   R(0) = 0; // reset $zero to 0
@@ -199,39 +299,12 @@ IFDEF(CONFIG_FTRACE, int rs1_for_jalr = BITS(INSTPAT_INST(s), 19, 15));
 
 int isa_exec_once(Decode *s) {
 #ifdef CONFIG_YSYXSOC
-  // Independently derive memory faults from the reference PC/registers/map.
-  // Do not inject the DUT's reported cause into the reference.
-  extern bool soc_memory_span(paddr_t, size_t);
-  extern bool soc_memory_writable(paddr_t, size_t);
-  extern bool soc_device_access(paddr_t, int, bool);
-  int fault = -1;
-  if (s->pc & 3) fault = 0;
-  else if (!soc_memory_span(s->pc, 4)) fault = 1;
-  if (fault < 0) {
-    uint32_t ins = vaddr_ifetch(s->pc, 4), op = ins & 127, f3=(ins>>12)&7;
-    if (op==0x73 && f3) {
-      unsigned csr=ins>>20, rd=(ins>>7)&31, rs=(ins>>15)&31;
-      bool known=csr==0x300 || csr==0x304 || csr==0x305 || csr==0x341 || csr==0x342 || csr==0x344;
-      if (!known || f3==4 || rd>=16 || (f3<4 && rs>=16)) fault=2;
-    }
-    if (op==3 || op==0x23) {
-      bool wr = op==0x23;
-      unsigned rs=(ins>>15)&31;
-      if (rs >= 16) fault=2;
-      else {
-        int32_t imm = wr ? (int32_t)((ins&0xfe000000)|((ins>>7&31)<<20))>>20 : (int32_t)ins>>20;
-        uint32_t a=cpu.gpr[rs]+imm;
-        int len=1<<(f3&3);
-        if ((f3&3)>2 || (wr && f3>2) || (!wr && f3==6)) fault=2;
-        else if (a & (len-1)) fault=wr ? 6 : 4;
-        else if (!(wr ? soc_memory_writable(a,len) : soc_memory_span(a,len)) &&
-                 !soc_device_access(a,len,wr)) fault=wr ? 7 : 5;
-      }
-    }
+  if (s->pc & 3) {
+    exception(s, 0, s->pc);
+    return 0;
   }
-  if (fault >= 0) {
-    s->dnpc = isa_raise_intr(fault, s->pc);
-    m_trap_update_mstatus(&cpu.csr.mstatus);
+  if (!soc_memory_span(s->pc, 4)) {
+    exception(s, 1, s->pc);
     return 0;
   }
 #endif
