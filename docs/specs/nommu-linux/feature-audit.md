@@ -116,7 +116,7 @@
   - `ysyxSoC/src/Top.scala` 将 `Config.sdramUseAXI` 设为 `true`，路径切换为 `xbar → AXI4Delayer (直通) → AXI4SDRAM (sdram_top_axi / sdram_axi_core) → 片外 sdram.v`；
   - 实现 `ysyxSoC/perip/sdram/sdram.v` 颗粒行为级状态机（4 Bank × 8192 Row × 512 Col × 16-bit，BL=2, CL=2）并对接 `npc/csrc/mem.cpp` 的 32 MiB DPI 数组；
   - `npc_axi4_guard.v` 放行 `0xa000_0000` 区间；
-  - 仿真端新增 `--sdram` / `--dtb` 预加载至 SDRAM，MROM 放 4 指令跳转 stub（`a0=0, a1=DTB, jr 0xa000_0000`）；Linux 内核 `CONFIG_DRAM_BASE=0xa0000000`；
+  - 仿真端新增 `--sdram` / `--dtb` 预加载至 SDRAM，MROM 放 4 指令跳转 stub（`a0=0, a1=DTB, jr 0xa000_0000`）。~~Linux 内核 `CONFIG_DRAM_BASE=0xa0000000`。~~ v6.12 的 RISC-V 内核由[板级 Kconfig](checkpoint-0-nemu-baseline/spec.md#54-内核initramfs-与-init) 设定 `PAGE_OFFSET`，验证 `_start=0xa0000000`。
   - NEMU 与 DiffTest 同步映射 32 MiB SDRAM。
 - **既有 SRAM / MROM / Flash / PSRAM**：全部保持不变，兼容现有 AM 回归。
 
@@ -147,6 +147,6 @@
 | 可用主存 | 8 KiB SRAM + 4 MiB PSRAM | + 32 MiB AXI4 SDRAM（`0xa000_0000`） |
 | 中断支持 | CLINT `MTI` | CLINT `MTI` + `MSI`（U-mode 无视 `MIE`） |
 | 仿真与 DiffTest | AM `cpu-tests`，ABI `0x534f4317`（23 words） | 保留 AM 回归；新增 `--linux-mode` 与 `--sdram`/`--dtb`；升级 DiffTest ABI 覆盖 32 GPR + 完整 CSR + `priv` + SDRAM |
-| 软件验收标准 | 跑通 `am-kernels` | Linux v6.12 NOMMU 启动至 U-mode bFLT `/init`，成功执行 `write()` 系统调用并经历 `>= 2` 次 CLINT 定时中断抢占，NPC 与 NEMU 架构状态一致 |
+| 软件验收标准 | 跑通 `am-kernels` | Linux v6.12 NOMMU 启动至 U-mode bFLT `/init`。~~仅用 CLINT 中断总数判定抢占。~~ MTI 总数至少 2 次，其中至少 1 次在两次 `write()` 之间打断 U 态并在原 PC 恢复执行。NPC 与 NEMU 架构状态一致 |
 
 > **后续延伸（Checkpoint 5，不在 Checkpoint 4 出口阻塞项内）**：L1 I-Cache（AXI4 burst refill）、UART RX 注入与 UART IRQ + 极简 PLIC（开放 `io_interrupt`），用于运行交互式 BusyBox `/bin/sh`。
