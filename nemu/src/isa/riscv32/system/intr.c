@@ -21,15 +21,35 @@ word_t isa_raise_intr(word_t NO, vaddr_t epc) {
   return cpu.csr.mtvec & ~3u;
 }
 
-// DiffTest supplies its own interrupt state. Synchronous exceptions save MIE here.
+// DiffTest supplies its own interrupt state. Synchronous exceptions and
+// standalone CLINT interrupts take this same architectural entry path.
 vaddr_t riscv_trap(word_t cause, vaddr_t epc, word_t tval) {
   word_t status = cpu.csr.mstatus;
   word_t saved_ie = (status & MSTATUS_MIE) << 4;
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  cpu.csr.mstatus = (cpu.priv << 11) | saved_ie;
+  cpu.csr.mtval = tval;
+  cpu.priv = PRIV_M;
+  cpu.reservation_valid = false;
+#else
   (void)tval;
   cpu.csr.mstatus = MSTATUS_MPP | saved_ie;
+#endif
   return isa_raise_intr(cause, epc);
 }
 
 word_t isa_query_intr(void) {
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  if (cpu.priv == PRIV_M && !(cpu.csr.mstatus & MSTATUS_MIE)) {
+    return INTR_EMPTY;
+  }
+  word_t pending = cpu.csr.mie & cpu.csr.mip;
+  if (pending & IRQ_MSIP) {
+    return 0x80000003u;
+  }
+  if (pending & IRQ_MTIP) {
+    return 0x80000007u;
+  }
+#endif
   return INTR_EMPTY;
 }

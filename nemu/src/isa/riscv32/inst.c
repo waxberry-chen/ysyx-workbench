@@ -90,14 +90,28 @@ static word_t *csr_register(word_t addr) {
     case 0x304: return &cpu.csr.mie;
     case 0x344: return &cpu.csr.mip;
 #endif
+#ifdef CONFIG_YSYXSOC_STANDALONE
+    case 0x340: return &cpu.csr.mscratch;
+    case 0x343: return &cpu.csr.mtval;
+#endif
     default: return NULL;
   }
 }
 
 static word_t csr_write_value(word_t addr, word_t value, word_t old) {
   switch (addr) {
+#ifdef CONFIG_YSYXSOC_STANDALONE
+    case 0x300:
+      // Unsupported MPP encodings select U.
+      if ((value & MSTATUS_MPP) != MSTATUS_MPP) {
+        value &= ~MSTATUS_MPP;
+      }
+      return value & (MSTATUS_MPP | MSTATUS_MPIE | MSTATUS_MIE);
+    case 0x304: return value & (IRQ_MSIP | IRQ_MTIP);
+#else
     case 0x300: return (value & 0x88u) | MSTATUS_MPP;
     case 0x304: return value & 0x80u;
+#endif
     case 0x305:
     case 0x341: return value & ~3u;
     case 0x344: return old;  // Hardware-owned pending bits.
@@ -107,6 +121,9 @@ static word_t csr_write_value(word_t addr, word_t value, word_t old) {
 
 static void exception(Decode *s, word_t cause, word_t tval) {
   s->dnpc = riscv_trap(cause, s->pc, tval);
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  s->isa.trapped = true;
+#endif
 }
 
 static void illegal_instruction(Decode *s) {
@@ -125,6 +142,26 @@ static void execute_csr(Decode *s, int rd, word_t src1) {
   enum { CSR_WRITE = 1, CSR_SET, CSR_CLEAR };
   int op = BITS(inst, 13, 12);
   bool write = op == CSR_WRITE || rs1 != 0;
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  if (BITS(addr, 9, 8) > cpu.priv || (write && BITS(addr, 11, 10) == 3)) {
+    illegal_instruction(s);
+    return;
+  }
+  // Constant CSRs need no backing storage. Legal writes are ignored.
+  switch (addr) {
+    case 0x301:  // misa: RV32IMAU
+      R(rd) = 0x40101101u;
+      return;
+    case 0x306:  // mcounteren
+    case 0x310:  // mstatush
+    case 0xf11:  // mvendorid
+    case 0xf12:  // marchid
+    case 0xf13:  // mimpid
+    case 0xf14:  // mhartid
+      R(rd) = 0;
+      return;
+  }
+#endif
   word_t *reg = csr_register(addr);
   if (!reg) {
     illegal_instruction(s);
@@ -172,20 +209,100 @@ static void load(Decode *s, int rd, vaddr_t addr, int len, bool sign_extend) {
   R(rd) = value;
 }
 
+static void write_memory(vaddr_t addr, int len, word_t value) {
+  Mw(addr, len, value);
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  if (cpu.reservation_addr == (addr >> 2)) {
+    cpu.reservation_valid = false;
+  }
+#endif
+}
+
 static void store(Decode *s, vaddr_t addr, int len, word_t value) {
   if (check_access(s, addr, len, true)) {
-    Mw(addr, len, value);
+    write_memory(addr, len, value);
   }
 }
+
+#ifdef CONFIG_YSYXSOC_STANDALONE
+static void load_reserved(Decode *s, int rd, vaddr_t addr) {
+  if (!check_access(s, addr, 4, false)) {
+    return;
+  }
+  R(rd) = Mr(addr, 4);
+  cpu.reservation_addr = addr >> 2;
+  cpu.reservation_valid = true;
+}
+
+static void store_conditional(Decode *s, int rd, vaddr_t addr, word_t value) {
+  bool reserved = cpu.reservation_valid && cpu.reservation_addr == (addr >> 2);
+  cpu.reservation_valid = false;
+  if (addr & 3) {
+    exception(s, 6, addr);
+  } else if (!reserved) {
+    R(rd) = 1;
+  } else if (check_access(s, addr, 4, true)) {
+    Mw(addr, 4, value);
+    R(rd) = 0;
+  }
+}
+
+enum { SWAP, ADD, XOR, AND, OR, MIN_SIGNED, MAX_SIGNED, MIN_UNSIGNED, MAX_UNSIGNED };
+
+static word_t amo_result(int op, word_t old, word_t value) {
+  switch (op) {
+    case SWAP: return value;
+    case ADD: return old + value;
+    case XOR: return old ^ value;
+    case AND: return old & value;
+    case OR: return old | value;
+    case MIN_SIGNED: return (int32_t)old < (int32_t)value ? old : value;
+    case MAX_SIGNED: return (int32_t)old > (int32_t)value ? old : value;
+    case MIN_UNSIGNED: return old < value ? old : value;
+    case MAX_UNSIGNED: return old > value ? old : value;
+    default: abort();
+  }
+}
+
+static void amo(Decode *s, int rd, vaddr_t addr, word_t value, int op) {
+  // Validate both halves before the read. Either failure is a store/AMO fault.
+  if (!check_access(s, addr, 4, true)) {
+    return;
+  }
+  if (!soc_memory_span(addr, 4) && !soc_device_access(addr, 4, false)) {
+    exception(s, 7, addr);
+    return;
+  }
+  word_t old = Mr(addr, 4);
+  write_memory(addr, 4, amo_result(op, old, value));
+  R(rd) = old;
+}
+#endif
 
 static void machine_return(Decode *s) {
   word_t status = cpu.csr.mstatus;
   word_t restored_ie = (status & MSTATUS_MPIE) >> 4;
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  if (cpu.priv != PRIV_M) {
+    illegal_instruction(s);
+    return;
+  }
+  cpu.priv = BITS(status, 12, 11);
+  cpu.reservation_valid = false;
+  cpu.csr.mstatus = MSTATUS_MPIE | restored_ie;
+#else
   cpu.csr.mstatus = MSTATUS_MPP | MSTATUS_MPIE | restored_ie;
+#endif
   s->dnpc = cpu.csr.mepc & ~3u;
 }
 
 static void jump(Decode *s, int rd, vaddr_t target) {
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  if (target & 3) {
+    exception(s, 0, target);
+    return;
+  }
+#endif
   s->dnpc = target;
   if (rd != 0) {
     R(rd) = s->snpc;
@@ -280,6 +397,21 @@ static int decode_exec(Decode *s) {
   INSTPAT("0000001 ????? ????? 110 ????? 01100 11", rem    , R, R(rd) = signed_rem(src1, src2));
   INSTPAT("0000001 ????? ????? 111 ????? 01100 11", remu   , R, R(rd) = src2 == 0 ? src1 : src1 % src2);
 
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  // RV32A. The single hart executes in order for all aq/rl combinations.
+  INSTPAT("00010?? 00000 ????? 010 ????? 01011 11", lr_w     , R, load_reserved(s, rd, src1));
+  INSTPAT("00011?? ????? ????? 010 ????? 01011 11", sc_w     , R, store_conditional(s, rd, src1, src2));
+  INSTPAT("00001?? ????? ????? 010 ????? 01011 11", amoswap  , R, amo(s, rd, src1, src2, SWAP));
+  INSTPAT("00000?? ????? ????? 010 ????? 01011 11", amoadd   , R, amo(s, rd, src1, src2, ADD));
+  INSTPAT("00100?? ????? ????? 010 ????? 01011 11", amoxor   , R, amo(s, rd, src1, src2, XOR));
+  INSTPAT("01100?? ????? ????? 010 ????? 01011 11", amoand   , R, amo(s, rd, src1, src2, AND));
+  INSTPAT("01000?? ????? ????? 010 ????? 01011 11", amoor    , R, amo(s, rd, src1, src2, OR));
+  INSTPAT("10000?? ????? ????? 010 ????? 01011 11", amomin   , R, amo(s, rd, src1, src2, MIN_SIGNED));
+  INSTPAT("10100?? ????? ????? 010 ????? 01011 11", amomax   , R, amo(s, rd, src1, src2, MAX_SIGNED));
+  INSTPAT("11000?? ????? ????? 010 ????? 01011 11", amominu  , R, amo(s, rd, src1, src2, MIN_UNSIGNED));
+  INSTPAT("11100?? ????? ????? 010 ????? 01011 11", amomaxu  , R, amo(s, rd, src1, src2, MAX_UNSIGNED));
+#endif
+
   // Zicsr. funct3 000 and 100 are not CSR operations.
   INSTPAT("??????? ????? ????? ?01 ????? 11100 11", csrrw  , CSR, execute_csr(s, rd, src1));
   INSTPAT("??????? ????? ????? ?10 ????? 11100 11", csrrs  , CSR, execute_csr(s, rd, src1));
@@ -287,8 +419,15 @@ static int decode_exec(Decode *s) {
   INSTPAT("??????? ????? ????? 000 ????? 00011 11", fence  , N, (void)0);
 
   INSTPAT("0011000 00010 00000 000 00000 11100 11", mret   , N, machine_return(s));
+#ifdef CONFIG_YSYXSOC_STANDALONE
+  INSTPAT("??????? ????? ????? 001 ????? 00011 11", fence_i, N, (void)0);
+  INSTPAT("0001000 00101 00000 000 00000 11100 11", wfi    , N, (void)0);
+  INSTPAT("0000000 00000 00000 000 00000 11100 11", ecall  , N, exception(s, cpu.priv == PRIV_U ? 8 : 11, 0));
+  INSTPAT("0000000 00001 00000 000 00000 11100 11", ebreak , N, exception(s, 3, s->pc));
+#else
   INSTPAT("0000000 00000 00000 000 00000 11100 11", ecall  , N, exception(s, 11, 0));
   INSTPAT("0000000 00001 00000 000 00000 11100 11", ebreak , N, NEMUTRAP(s->pc, R(10)));
+#endif
   INSTPAT("??????? ????? ????? ??? ????? ????? ??", inv    , N, illegal_instruction(s));
   INSTPAT_END();
 
